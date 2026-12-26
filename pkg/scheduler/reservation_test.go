@@ -367,3 +367,124 @@ func TestTopologyGangSearchNodesIncludesReservations(t *testing.T) {
 
 	assert.Equal(t, out["gang-b"].Devices.DeviceLists[0].Device.Usedmem, int64(6000))
 }
+
+func Test_gpuReservation_podSelectorRequiresReservedDevice(t *testing.T) {
+	r := reserving("r", "", 6000)
+	r.Spec.PodSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"app": "x"}}
+	match := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default", UID: "p", Labels: map[string]string{"app": "x"}, CreationTimestamp: r.CreationTimestamp}}
+
+	assert.Assert(t, !r.consumed([]*device.PodInfo{{Pod: match, NodeID: "other-node", Devices: device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: reservedGPU}}}}}}))
+	assert.Assert(t, !r.consumed([]*device.PodInfo{{Pod: match, NodeID: moveNodeX, Devices: device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "other-gpu"}}}}}}))
+	assert.Assert(t, !r.consumed([]*device.PodInfo{{Pod: match, NodeID: moveNodeX}}))
+	assert.Assert(t, r.consumed([]*device.PodInfo{{Pod: match, NodeID: moveNodeX, Devices: device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: reservedGPU}}}}}}))
+}
+
+func Test_syncReservations_PodSelectorKeepsReservationWhenOtherMatchingPodsPlaceElsewhere(t *testing.T) {
+	r := reserving("r", "", 6000)
+	r.Spec.PodSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"app": "x"}}
+
+	first := asking("first", 0, 6000)
+	first.Labels = map[string]string{"app": "x"}
+	first.CreationTimestamp = r.CreationTimestamp
+
+	noGPU := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "no-gpu", Namespace: "default", UID: "no-gpu", Labels: map[string]string{"app": "x"}, CreationTimestamp: r.CreationTimestamp},
+		Spec:       corev1.PodSpec{NodeName: moveNodeX},
+	}
+	other := asking("other", 0, 6000)
+	intended := asking("intended", 0, 6000)
+	intended.Labels = map[string]string{"app": "x"}
+	intended.CreationTimestamp = r.CreationTimestamp
+
+	s := nominationScheduler(t, first, noGPU, other, intended)
+	s.addNode("node-y", testNodeInfo("node-y", 1))
+	sync := withReservations(t, s, r)
+
+	assert.Assert(t, filterOn(t, s, first, "node-y"))
+	phase, message := sync("r")
+	assert.Equal(t, phase, reservationHeld, message)
+	assert.Assert(t, !filterOn(t, s, other, moveNodeX), "reservation must still block unrelated pods")
+	assert.Assert(t, filterOn(t, s, intended, moveNodeX), "intended matching pod should still fit on reserved node")
+}
+
+func Test_syncReservations_PodSelectorReleasesWhenMatchingPodBindsReservedDevice(t *testing.T) {
+	r := reserving("r", "", 6000)
+	r.Spec.PodSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"app": "x"}}
+
+	bound := asking("bound", 0, 6000)
+	bound.Labels = map[string]string{"app": "x"}
+	bound.CreationTimestamp = r.CreationTimestamp
+	bound.Spec.NodeName = moveNodeX
+	bound.Annotations = device.EncodePodDevices(device.SupportDevices, device.PodDevices{
+		nvidia.NvidiaGPUDevice: {{{UUID: reservedGPU, Type: nvidia.NvidiaGPUDevice, Usedmem: 6000}}},
+	})
+
+	s := nominationScheduler(t, bound)
+	phase, _ := withReservations(t, s, r)("r")
+	assert.Equal(t, phase, reservationReleased)
+}
+
+// reservationListerWith gives a lister the reservations as they are, phases
+// included, without running the leader's sync.
+func reservationListerWith(t *testing.T, reservations ...*gpuReservation) cache.GenericLister {
+	t.Helper()
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	for _, r := range reservations {
+		content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(r)
+		assert.NilError(t, err)
+		obj := &unstructured.Unstructured{Object: content}
+		obj.SetAPIVersion("hami.io/v1alpha1")
+		obj.SetKind("GPUReservation")
+		assert.NilError(t, indexer.Add(obj))
+	}
+	return cache.NewGenericLister(indexer, gpuReservations.GroupResource())
+}
+
+func Test_HeldReservationMemory(t *testing.T) {
+	withPhase := func(r *gpuReservation, phase string) *gpuReservation {
+		r.Status.Phase = phase
+		return r
+	}
+	tests := []struct {
+		name         string
+		reservations []*gpuReservation
+		want         map[string]map[string]int64
+	}{
+		{
+			name: "no reservations",
+			want: map[string]map[string]int64{},
+		},
+		{
+			name:         "a held reservation counts",
+			reservations: []*gpuReservation{withPhase(reserving("held", "owner", 6000), reservationHeld)},
+			want:         map[string]map[string]int64{moveNodeX: {reservedGPU: 6000}},
+		},
+		{
+			name:         "a released reservation does not count",
+			reservations: []*gpuReservation{withPhase(reserving("released", "owner", 6000), reservationReleased)},
+			want:         map[string]map[string]int64{},
+		},
+		{
+			name:         "a reservation without a phase does not count",
+			reservations: []*gpuReservation{reserving("pending", "owner", 6000)},
+			want:         map[string]map[string]int64{},
+		},
+		{
+			name: "reservations on the same device add up",
+			reservations: []*gpuReservation{
+				withPhase(reserving("first", "owner", 1000), reservationHeld),
+				withPhase(reserving("second", "other", 2000), reservationHeld),
+			},
+			want: map[string]map[string]int64{moveNodeX: {reservedGPU: 3000}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &Scheduler{}
+			if len(tt.reservations) > 0 {
+				s.reservationLister = reservationListerWith(t, tt.reservations...)
+			}
+			assert.DeepEqual(t, s.HeldReservationMemory(), tt.want)
+		})
+	}
+}
