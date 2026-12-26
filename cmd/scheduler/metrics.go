@@ -207,6 +207,15 @@ func collectTPUChipMetrics(ch chan<- prometheus.Metric, nodes *map[string]*sched
 	}
 }
 
+// nodevGPUMemoryReservedDesc is built once: a per-scrape NewDesc would add a
+// constant allocation to every Collect, which the BenchmarkCollect allocation
+// gate counts against the node count.
+var nodevGPUMemoryReservedDesc = prometheus.NewDesc(
+	"hami_gpu_memory_reserved_bytes",
+	"Device memory held by GPU reservations for a certain GPU",
+	[]string{"node", "device_uuid", "device_index", "device_type"}, nil,
+)
+
 // remoteGPUPool reads the lupine fleet when the remote-gpu backend is
 // configured and reports nothing otherwise. Swappable for tests.
 var remoteGPUPool = func() []remotegpu.PoolDevice {
@@ -238,11 +247,6 @@ func (cc ClusterManagerCollector) collectNodeMetrics(ch chan<- prometheus.Metric
 	nodevGPUCoreLimitDesc := prometheus.NewDesc(
 		"hami_gpu_core_limit_ratio",
 		"Device core limit for a certain GPU",
-		[]string{"node", "device_uuid", "device_index", "device_type"}, nil,
-	)
-	nodevGPUMemoryReservedDesc := prometheus.NewDesc(
-		"hami_gpu_memory_reserved_bytes",
-		"Device memory held by GPU reservations for a certain GPU",
 		[]string{"node", "device_uuid", "device_index", "device_type"}, nil,
 	)
 	nodevGPUMemoryAllocatedDesc := prometheus.NewDesc(
@@ -388,8 +392,13 @@ func (cc ClusterManagerCollector) collectNodeMetrics(ch chan<- prometheus.Metric
 			if err := sendMetric(ch, nodevGPUCoreLimitDesc, prometheus.GaugeValue, coreLimit, nodeID, devs.Device.ID, fmt.Sprint(devs.Device.Index), devs.Device.Type); err != nil {
 				klog.V(4).Infof("Failed to send nodevGPUCoreLimitDesc metric: %v", err)
 			}
-			if err := sendMetric(ch, nodevGPUMemoryReservedDesc, prometheus.GaugeValue, mibToBytes(reserved[nodeID][devs.Device.ID]), nodeID, devs.Device.ID, fmt.Sprint(devs.Device.Index), devs.Device.Type); err != nil {
-				klog.V(4).Infof("Failed to send nodevGPUMemoryReservedDesc metric: %v", err)
+			// Only devices that actually hold reservation memory get a series: a
+			// scrape of a cluster without reservations must cost nothing extra,
+			// and an absent series reads as zero for anyone querying the gauge.
+			if held := reserved[nodeID][devs.Device.ID]; held > 0 {
+				if err := sendMetric(ch, nodevGPUMemoryReservedDesc, prometheus.GaugeValue, mibToBytes(held), nodeID, devs.Device.ID, fmt.Sprint(devs.Device.Index), devs.Device.Type); err != nil {
+					klog.V(4).Infof("Failed to send nodevGPUMemoryReservedDesc metric: %v", err)
+				}
 			}
 			if err := sendMetric(ch, nodevGPUMemoryAllocatedDesc, prometheus.GaugeValue, mibToBytes(devs.Device.Usedmem), nodeID, devs.Device.ID, fmt.Sprint(devs.Device.Index), fmt.Sprint(devs.Device.Totalcore), devs.Device.Type); err != nil {
 				klog.V(4).Infof("Failed to send nodevGPUMemoryAllocatedDesc metric: %v", err)

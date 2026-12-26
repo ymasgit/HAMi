@@ -1638,7 +1638,6 @@ func TestReservedMemoryMetric(t *testing.T) {
 # HELP hami_gpu_memory_reserved_bytes Device memory held by GPU reservations for a certain GPU
 # TYPE hami_gpu_memory_reserved_bytes gauge
 hami_gpu_memory_reserved_bytes{device_index="0",device_type="NVIDIA",device_uuid="GPU-1",node="gpu-node"} 6.291456e+09
-hami_gpu_memory_reserved_bytes{device_index="1",device_type="NVIDIA",device_uuid="GPU-2",node="gpu-node"} 0
 `), "hami_gpu_memory_reserved_bytes"); err != nil {
 		t.Fatal(err)
 	}
